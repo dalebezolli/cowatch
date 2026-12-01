@@ -18,7 +18,9 @@ func (s *Server) createRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.mu.Lock()
 	s.rooms[newRoom.RoomID] = newRoom
+	s.mu.Unlock()
 	go newRoom.RunEventLoop()
 
 	s.Send(w, newRoom, nil)
@@ -26,7 +28,7 @@ func (s *Server) createRoom(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getRoom(w http.ResponseWriter, r *http.Request) {
 	roomID := room.RoomID(r.PathValue("roomId"))
-	requestedRoom, exists := s.rooms[roomID]
+	requestedRoom, exists := s.findRoom(roomID)
 
 	if !exists {
 		w.WriteHeader(http.StatusNotFound)
@@ -35,4 +37,11 @@ func (s *Server) getRoom(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.Send(w, requestedRoom, nil)
+}
+
+func (s *Server) findRoom(id room.RoomID) (*room.Room, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	requestedRoom, exists := s.rooms[id]
+	return requestedRoom, exists
 }

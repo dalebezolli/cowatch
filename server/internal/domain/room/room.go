@@ -13,14 +13,20 @@ type Room struct {
 	Name   string `json:"name"`
 	RoomID RoomID `json:"id"`
 
-	watchers         map[model.PrivateID]bool
-	hosts            map[model.PrivateID]bool
+	watchers         map[model.PrivateID]Connection
 	playlist         []*VideoDetails
 	latestReflection *VideoState
 	owner            model.PrivateID
 
-	eventChan    chan RoomEvent
+	commands     chan func()
+	done         chan struct{}
 	eventManager WSRoomMessageTriggerer
+}
+
+type Connection struct {
+	ID        uuid.UUID
+	PrivateID model.PrivateID
+	PublicID  string
 }
 
 type VideoDetails struct {
@@ -45,76 +51,61 @@ func NewRoom(name string, owner model.PrivateID, eventManager WSRoomMessageTrigg
 		Name:   name,
 		RoomID: RoomID(uuid.NewString()),
 
-		watchers:         make(map[model.PrivateID]bool),
-		hosts:            make(map[model.PrivateID]bool),
+		watchers:         make(map[model.PrivateID]Connection),
 		playlist:         make([]*VideoDetails, 0, 10),
 		latestReflection: nil,
 		owner:            owner,
 
-		eventChan:    make(chan RoomEvent),
+		commands:     make(chan func()),
+		done:         make(chan struct{}),
 		eventManager: eventManager,
 	}
-
-	room.UpgradeToHost(owner)
 
 	return room, nil
 }
 
-func (r *Room) AddUser(watcher model.PrivateID) {
-	r.watchers[watcher] = true
-
-	r.SendRoomEvent(RoomEvent{
-		Type:        RoomEventTypeInitConnection,
-		From:        watcher,
-		RequestDate: time.Now(),
-	})
-
-	r.SendRoomEvent(RoomEvent{
-		Type:        RoomEventTypeUpdateWatchers,
-		From:        watcher,
-		RequestDate: time.Now(),
-	})
-}
-
-func (r *Room) GetActiveUsers() []model.PrivateID {
-	watchers := make([]model.PrivateID, 0, len(r.watchers))
-	for watcher, exists := range r.watchers {
-		if !exists {
-			continue
+func (r *Room) AddUser(connection Connection) bool {
+	return r.submit(func() {
+		previous := r.watchers[connection.PrivateID]
+		r.watchers[connection.PrivateID] = connection
+		if previous.ID != uuid.Nil && previous.ID != connection.ID {
+			r.eventManager.TriggerUserMessage([]uuid.UUID{previous.ID}, RoomResponse{Type: RoomResponseTypeDisconnect})
 		}
-		watchers = append(watchers, watcher)
-	}
 
-	return watchers
-}
-
-func (r *Room) RemoveUser(id model.PrivateID) {
-	r.watchers[id] = false
-
-	if r.latestReflection != nil && id == r.latestReflection.From {
-		r.SendRoomEvent(RoomEvent{
-			Type:        RoomEventTypeGetNextAvailableHost,
-			From:        id,
-			RequestDate: time.Now(),
+		r.eventManager.TriggerUserMessage([]uuid.UUID{connection.ID}, RoomResponse{
+			Type: RoomResponseTypeInitConnection,
+			Details: RoomResponseDetailsInitConnection{
+				IsOwner:    connection.PrivateID == r.owner,
+				IsHost:     connection.PrivateID == r.owner,
+				Reflection: r.latestReflection,
+			},
 		})
-	}
-
-	r.SendRoomEvent(RoomEvent{
-		Type:        RoomEventTypeUpdateWatchers,
-		From:        id,
-		RequestDate: time.Now(),
+		r.updateWatchers()
 	})
 }
 
-func (r *Room) UpgradeToHost(id model.PrivateID) {
-	r.hosts[id] = true
+func (r *Room) RemoveUser(connection Connection) {
+	r.submit(func() {
+		if r.watchers[connection.PrivateID].ID != connection.ID {
+			return
+		}
+		connection.ID = uuid.Nil
+		r.watchers[connection.PrivateID] = connection
+		if r.latestReflection != nil && connection.PrivateID == r.latestReflection.From {
+			r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{
+				Type: RoomResponseTypeGetNextAvailableHost,
+			})
+		}
+		r.updateWatchers()
+	})
 }
 
-func (r *Room) DowngradeFromHost(id model.PrivateID) {
-	delete(r.hosts, id)
-}
-
-func (r *Room) IsHost(id model.PrivateID) bool {
-	_, exists := r.hosts[id]
-	return exists
+func (r *Room) activeConnections() []uuid.UUID {
+	connections := make([]uuid.UUID, 0, len(r.watchers))
+	for _, watcher := range r.watchers {
+		if watcher.ID != uuid.Nil {
+			connections = append(connections, watcher.ID)
+		}
+	}
+	return connections
 }

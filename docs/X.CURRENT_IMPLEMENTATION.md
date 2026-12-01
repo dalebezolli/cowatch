@@ -48,22 +48,22 @@ Document events use `CowatchClient:<event>` toward core and `CowatchCore:<event>
 
 | Schema | Fields |
 | --- | --- |
-| HTTP room | `{id, name}`, with a UUID room ID. The domain also stores owner ID, host IDs, watcher IDs and active flags, playlist, latest reflection, event channel and event dispatcher. |
-| Watcher connection | Socket, authenticated user, room, stop channel and ping ticker. Server indexes watchers by private user ID. |
+| HTTP room | `{id, name}`, with a UUID room ID. The room loop owns membership, activity expiry, and the latest reflection. The room also stores its owner and playlist. |
+| Watcher connection | Socket, room, authenticated identity, and a stop signal for the ping loop. The HTTP server indexes sockets by socket ID. |
 | User | JSON `{id, publicId, email, name, icon}`. The Go model also stores auth ID, creation time and tester status. |
-| Watcher roster item | `{publicId, isHost, isOwner, isActive}`. The roster builder currently fills `publicId` from the private-ID map key. |
+| Watcher roster item | `{publicId, isHost, isOwner, isActive}`. `publicId` comes from the authenticated user's public profile. |
 | Playback | `{videoId, playbackState, playbackSeconds}`, with integer state and seconds. The response adds `sentAt`; the domain also tracks the sender. |
 | Playlist entry | `VideoID`, `QueuedBy`. Domain methods add, remove and read queue entries. |
-| Envelopes | HTTP `{data, error}`. Room socket input `{type, details, requestDate, from}`, with JSON text in `details` and socket identity replacing `from`. Output `{type, details}`, with structured data or null. |
+| Envelopes | HTTP `{data, error}`. Room socket input `{type, details, requestDate}`, with JSON text in `details`. The server identifies the sender from the socket. Output `{type, details}`, with structured data or null. |
 
 | Flow | Events and effects |
 | --- | --- |
 | Auth | Socket `/api/auth/init` → `{data: processID, error: null}`. `GET /api/auth/redirect?process-id=…` returns the provider URL. `GET /api/auth/callback` processes code and state and relays the user as raw JSON to the auth socket, then closes it. `GET /api/auth` looks up a user from the Authorization header. |
 | Create / read | Authenticated `POST /api/room` creates a room named `Test room`, grants the creator host status and starts its event loop. `GET /api/room/{roomId}` returns the HTTP room. |
-| Join | Authenticated socket `/api/connect/{roomId}` marks the watcher active. Internal `initConnection` → `initConnection {isOwner, isHost, reflection}` to the newcomer. Internal `updateWatchers` → `updateWatchers {Watchers: [...]}` to active watchers. |
-| Playback | `reflect` → `reflect` with the latest playback state to active watchers. The server requires a host, a video ID and a request date. With the same video ID, the previous reflecting host retains control. |
+| Join | Authenticated socket `/api/connect/{roomId}` marks the watcher active. The loop replaces their previous socket in this room and sends `initConnection {isOwner, isHost, reflection}` to the newcomer, then `updateWatchers {Watchers: [...]}` to active watchers. |
+| Playback | `reflect` → `reflect` with the latest playback state to active watchers. The server requires the room creator's current socket, a video ID, and a request date. |
 | Leave / failover | `disconnect` → `disconnect` to the requester and socket cleanup. Read failure also triggers cleanup. The watcher becomes inactive. If they sent the latest reflection, the loop broadcasts `getNextAvailableHost` with null details before `updateWatchers`. Host selection has no completion event. |
 | Heartbeat / expiry | WebSocket Ping control frames every 10 seconds, with Pong extending the 15-second read deadline. After 10 minutes without a room event, the loop sends `disconnect` to active watchers and drops the room. |
-| Domain-only actions | Host promotion/demotion and playlist operations have no HTTP route or room event. Socket dispatch also accepts the names of internal room events. |
+| Domain-only actions | Playlist operations have no HTTP route or room event. |
 
 [API entry](../server/cmd/server/main.go) · [Routes](../server/internal/http/server.go) · [Room domain](../server/internal/domain/room/room.go) · [Events](../server/internal/domain/room/events.go) · [Watcher lifecycle](../server/internal/http/watcher.go) · [Socket output](../server/internal/http/websocket.go) · [Auth](../server/internal/http/auth.go) · [Auth relay](../server/internal/service/auth_relay.go)

@@ -3,10 +3,12 @@ package http
 import (
 	"encoding/json"
 	"net/http"
+	"sync"
 
 	"github.com/cowatch/internal/domain/room"
 	"github.com/cowatch/internal/model"
 	"github.com/cowatch/internal/service"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -16,7 +18,8 @@ type Server struct {
 	address  string
 
 	authService *service.AuthService
-	watchers    map[model.PrivateID]*Watcher
+	mu          sync.RWMutex
+	watchers    map[uuid.UUID]*Watcher
 	rooms       map[room.RoomID]*room.Room
 }
 
@@ -33,7 +36,7 @@ func NewServer(authService *service.AuthService, address string) (*Server, error
 
 		authService: authService,
 
-		watchers: make(map[model.PrivateID]*Watcher),
+		watchers: make(map[uuid.UUID]*Watcher),
 		rooms:    make(map[room.RoomID]*room.Room),
 	}
 

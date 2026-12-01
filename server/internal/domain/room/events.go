@@ -1,97 +1,76 @@
 package room
 
 import (
-	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"github.com/cowatch/internal/model"
+	"github.com/google/uuid"
 )
 
 const roomInactivityTime = 10 * time.Minute
 
 func (r *Room) RunEventLoop() {
 	defer func() {
-		close(r.eventChan)
+		close(r.done)
 		r.eventManager.CloseRoom(r.RoomID)
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), roomInactivityTime)
+	timer := time.NewTimer(roomInactivityTime)
+	defer timer.Stop()
 
 	for {
 		select {
-		case nextEvent := <-r.eventChan:
-
-			switch t := nextEvent.Type; t {
-			case RoomEventTypeInitConnection:
-				responseDetails := RoomResponseDetailsInitConnection{
-					IsOwner: nextEvent.From == r.owner,
-					IsHost:  r.IsHost(nextEvent.From),
-				}
-
-				if r.latestReflection != nil {
-					responseDetails.Reflection = r.latestReflection
-				}
-
-				response := RoomResponse{
-					Type:    RoomResponseTypeInitConnection,
-					Details: responseDetails,
-				}
-
-				r.eventManager.TriggerUserMessage([]model.PrivateID{nextEvent.From}, response)
-			case RoomEventTypeUpdateWatchers:
-				r.OnUpdateWatchers()
-			case RoomEventTypeGetNextAvailableHost:
-				r.eventManager.TriggerUserMessage(r.GetActiveUsers(), RoomResponse{
-					Type: RoomResponseTypeGetNextAvailableHost,
-				})
-			case RoomEventTypeReflect:
-				var reflectData ReflectEventData
-				json.Unmarshal([]byte(nextEvent.Details), &reflectData)
-
-				r.OnReflectEvent(nextEvent.From, reflectData, nextEvent.RequestDate)
-			case RoomEventTypeDisconnect:
-				r.eventManager.TriggerUserMessage([]model.PrivateID{nextEvent.From}, RoomResponse{Type: RoomResponseTypeDisconnect})
-			}
-
-			cancel()
-			ctx, cancel = context.WithTimeout(context.Background(), roomInactivityTime)
-
-		case <-ctx.Done():
-			fmt.Println("Closing room due to inactivity, sending dc request to:", r.GetActiveUsers())
-			r.eventManager.TriggerUserMessage(r.GetActiveUsers(), RoomResponse{Type: RoomResponseTypeDisconnect})
-			cancel()
+		case apply := <-r.commands:
+			apply()
+			timer.Reset(roomInactivityTime)
+		case <-timer.C:
+			r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{Type: RoomResponseTypeDisconnect})
 			return
 		}
 	}
 }
 
-func (r *Room) SendRoomEvent(event RoomEvent) {
-	r.eventChan <- event
+func (r *Room) submit(apply func()) bool {
+	select {
+	case r.commands <- apply:
+		return true
+	case <-r.done:
+		return false
+	}
+}
+
+func (r *Room) SendRoomEvent(connection Connection, event RoomEvent) bool {
+	return r.submit(func() {
+		if r.watchers[connection.PrivateID].ID != connection.ID {
+			return
+		}
+		switch event.Type {
+		case RoomEventTypeReflect:
+			var data ReflectEventData
+			if json.Unmarshal([]byte(event.Details), &data) == nil {
+				r.reflect(connection.PrivateID, data, event.RequestDate)
+			}
+		case RoomEventTypeDisconnect:
+			r.eventManager.TriggerUserMessage([]uuid.UUID{connection.ID}, RoomResponse{Type: RoomResponseTypeDisconnect})
+		}
+	})
 }
 
 type WSRoomMessageTriggerer interface {
-	TriggerUserMessage(to []model.PrivateID, response RoomResponse) error
+	TriggerUserMessage(to []uuid.UUID, response RoomResponse)
 	CloseRoom(roomID RoomID)
 }
 
 type RoomEvent struct {
-	From        model.PrivateID `json:"from"`
-	RequestDate time.Time       `json:"requestDate"`
-	Type        RoomEventType   `json:"type"`
-	Details     string          `json:"details"`
+	RequestDate time.Time     `json:"requestDate"`
+	Type        RoomEventType `json:"type"`
+	Details     string        `json:"details"`
 }
 
 type RoomEventType string
 
 const (
-	// Internal requests that are managed from the server
-	RoomEventTypeInitConnection       RoomEventType = "initConnection"
-	RoomEventTypeGetNextAvailableHost RoomEventType = "getNextAvailableHost"
-	RoomEventTypeUpdateWatchers       RoomEventType = "updateWatchers"
-
-	// User sent events
 	RoomEventTypeReflect    RoomEventType = "reflect"
 	RoomEventTypeDisconnect RoomEventType = "disconnect"
 )
@@ -137,16 +116,12 @@ type RawWatcher struct {
 	IsActive bool   `json:"isActive"`
 }
 
-func (r *Room) OnReflectEvent(from model.PrivateID, eventData ReflectEventData, requestDate time.Time) {
+func (r *Room) reflect(from model.PrivateID, eventData ReflectEventData, requestDate time.Time) {
 	if len(eventData.VideoId) == 0 || requestDate.IsZero() || len(from) == 0 {
 		return
 	}
 
-	if !r.IsHost(from) {
-		return
-	}
-
-	if r.latestReflection != nil && from != r.latestReflection.From && eventData.VideoId == r.latestReflection.VideoId {
+	if from != r.owner {
 		return
 	}
 
@@ -158,25 +133,25 @@ func (r *Room) OnReflectEvent(from model.PrivateID, eventData ReflectEventData, 
 		At:              requestDate,
 	}
 
-	r.eventManager.TriggerUserMessage(r.GetActiveUsers(), RoomResponse{
+	r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{
 		Type:    RoomResponseTypeReflect,
 		Details: r.latestReflection,
 	})
 }
 
-func (r *Room) OnUpdateWatchers() {
+func (r *Room) updateWatchers() {
 	watcherList := make([]RawWatcher, 0, len(r.watchers))
 
-	for id, active := range r.watchers {
+	for id, watcher := range r.watchers {
 		watcherList = append(watcherList, RawWatcher{
-			PublicId: string(id),
-			IsActive: active,
-			IsHost:   r.IsHost(id),
+			PublicId: watcher.PublicID,
+			IsActive: watcher.ID != uuid.Nil,
+			IsHost:   r.owner == id,
 			IsOwner:  r.owner == id,
 		})
 	}
 
-	r.eventManager.TriggerUserMessage(r.GetActiveUsers(), RoomResponse{
+	r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{
 		Type: RoomResponseTypeUpdateWatchers,
 		Details: RoomResponseDetailsUpdateWatchers{
 			Watchers: watcherList,

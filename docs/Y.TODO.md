@@ -8,7 +8,7 @@ For each change, settle the relevant behavior in the spec and write a short acce
 
 ## 1. Room lifecycle
 
-- [ ] Make one room loop own in-memory membership and lifecycle changes. Keep the room registry and socket I/O in the HTTP/WebSocket layer.
+- [x] Make one room loop own in-memory membership and lifecycle changes. Keep the room registry and socket I/O in the HTTP/WebSocket layer.
 - [ ] Implement create and join on the documented endpoints with `cowatch.v1.json`. Supply identity in integration tests while auth is being decided. Resolve creator ownership before exposing room creation.
 - [ ] Give each socket one writer, a bounded outbound queue, and cleanup that runs once. Route heartbeat and delivery without blocking the room loop.
 - [ ] Implement disconnect, reservation, reconnect, explicit leave, ownership transfer, and expiry. Reject pending and late traffic from replaced sockets.

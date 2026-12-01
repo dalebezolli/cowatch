@@ -1,23 +1,20 @@
 package http
 
 import (
-	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/cowatch/internal/domain/room"
 	"github.com/cowatch/internal/model"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
 type Watcher struct {
-	conn *websocket.Conn
-	user *model.User
-	room *room.Room
-
-	stopChan   chan bool
-	tickerPing *time.Ticker
+	conn       *websocket.Conn
+	room       *room.Room
+	connection room.Connection
+	done       chan struct{}
 }
 
 const (
@@ -26,19 +23,9 @@ const (
 	pongWait              = (pingPeriod * 3) / 2
 )
 
-func newWatcher(conn *websocket.Conn, user *model.User, room *room.Room) *Watcher {
-	return &Watcher{
-		conn: conn,
-		user: user,
-		room: room,
-
-		stopChan: make(chan bool),
-	}
-}
-
 func (s *Server) connectToRoom(w http.ResponseWriter, r *http.Request) {
 	roomID := room.RoomID(r.PathValue("roomId"))
-	requestedRoom, exists := s.rooms[roomID]
+	requestedRoom, exists := s.findRoom(roomID)
 
 	if !exists {
 		w.WriteHeader(http.StatusNotFound)
@@ -54,24 +41,30 @@ func (s *Server) connectToRoom(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user := (r.Context().Value(AuthContextKey{"user"})).(*model.User)
-	watcher := newWatcher(conn, user, requestedRoom)
-
-	s.watchers[user.Id] = watcher
-	requestedRoom.AddUser(user.Id)
+	watcher := &Watcher{
+		conn: conn,
+		room: requestedRoom,
+		connection: room.Connection{
+			ID:        uuid.New(),
+			PrivateID: user.Id,
+			PublicID:  user.PublicId,
+		},
+		done: make(chan struct{}),
+	}
+	s.mu.Lock()
+	s.watchers[watcher.connection.ID] = watcher
+	s.mu.Unlock()
+	if !requestedRoom.AddUser(watcher.connection) {
+		s.cleanReadPump(watcher)
+		return
+	}
 
 	go s.readPump(watcher)
 	go s.ping(watcher)
 }
 
 func (s *Server) readPump(w *Watcher) {
-	defer func() {
-		s.cleanReadPump(w)
-	}()
-
-	go func() {
-		<-w.stopChan
-		s.cleanReadPump(w)
-	}()
+	defer s.cleanReadPump(w)
 
 	w.conn.SetReadLimit(watcherMaxMessageSize)
 	w.conn.SetReadDeadline(time.Now().Add(pongWait))
@@ -81,53 +74,38 @@ func (s *Server) readPump(w *Watcher) {
 	})
 
 	for {
-		var nextMsg room.RoomEvent
-		err := w.conn.ReadJSON(&nextMsg)
-
-		log.Printf("Received %+v\n", nextMsg)
-
-		if err != nil {
-			if strings.Contains(err.Error(), "use of closed network connection") {
-				return
-			}
-
-			log.Printf("readPump: Error while reading next message %s for message: %+v\n", err, nextMsg)
+		var event room.RoomEvent
+		if err := w.conn.ReadJSON(&event); err != nil {
 			return
 		}
-
-		nextMsg.From = w.user.Id
-		w.room.SendRoomEvent(nextMsg)
+		if !w.room.SendRoomEvent(w.connection, event) {
+			return
+		}
 	}
 }
 
 func (s *Server) ping(w *Watcher) {
-	w.tickerPing = time.NewTicker(pingPeriod)
-
-	defer func() {
-		w.tickerPing.Stop()
-	}()
+	ticker := time.NewTicker(pingPeriod)
+	defer ticker.Stop()
 
 	for {
-		<-w.tickerPing.C
-		if err := w.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+		select {
+		case <-w.done:
 			return
+		case <-ticker.C:
+			if err := w.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(pongWait)); err != nil {
+				w.conn.Close()
+				return
+			}
 		}
 	}
 }
 
 func (s *Server) cleanReadPump(w *Watcher) {
-	// Breaks concurrency ^-^
-	if _, exists := s.watchers[w.user.Id]; !exists {
-		return
-	}
-
-	err := w.conn.Close()
-	if err != nil {
-		return
-	}
-
-	w.room.RemoveUser(w.user.Id)
-	w.tickerPing.Stop()
-	close(w.stopChan)
-	delete(s.watchers, w.user.Id)
+	close(w.done)
+	w.conn.Close()
+	s.mu.Lock()
+	delete(s.watchers, w.connection.ID)
+	s.mu.Unlock()
+	w.room.RemoveUser(w.connection)
 }
