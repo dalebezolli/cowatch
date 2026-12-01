@@ -1,9 +1,14 @@
-.PHONY: build vet fmt
+ADDR ?= 127.0.0.1:9090
+
+.PHONY: build run vet fmt
 build: vet
-	go build -o bin/server cmd/server/main.go
+	go build -o bin/server ./cmd/server
 
-vet: fmt
-	go vet
+run:
+	go run ./cmd/server -addr "$(ADDR)"
 
-fmt: 
+vet:
+	go vet ./...
+
+fmt:
 	go fmt ./...
