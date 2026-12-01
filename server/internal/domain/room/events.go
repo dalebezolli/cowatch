@@ -1,10 +1,8 @@
 package room
 
 import (
-	"encoding/json"
 	"time"
 
-	"github.com/cowatch/internal/model"
 	"github.com/google/uuid"
 )
 
@@ -13,7 +11,7 @@ const roomInactivityTime = 10 * time.Minute
 func (r *Room) RunEventLoop() {
 	defer func() {
 		close(r.done)
-		r.eventManager.CloseRoom(r.RoomID)
+		r.delivery.CloseRoom(r.RoomID)
 	}()
 
 	timer := time.NewTimer(roomInactivityTime)
@@ -25,7 +23,7 @@ func (r *Room) RunEventLoop() {
 			apply()
 			timer.Reset(roomInactivityTime)
 		case <-timer.C:
-			r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{Type: RoomResponseTypeDisconnect})
+			r.delivery.CloseSockets(r.activeSockets(uuid.Nil))
 			return
 		}
 	}
@@ -40,121 +38,82 @@ func (r *Room) submit(apply func()) bool {
 	}
 }
 
-func (r *Room) SendRoomEvent(connection Connection, event RoomEvent) bool {
-	return r.submit(func() {
-		if r.watchers[connection.PrivateID].ID != connection.ID {
-			return
-		}
-		switch event.Type {
-		case RoomEventTypeReflect:
-			var data ReflectEventData
-			if json.Unmarshal([]byte(event.Details), &data) == nil {
-				r.reflect(connection.PrivateID, data, event.RequestDate)
-			}
-		case RoomEventTypeDisconnect:
-			r.eventManager.TriggerUserMessage([]uuid.UUID{connection.ID}, RoomResponse{Type: RoomResponseTypeDisconnect})
-		}
-	})
-}
-
-type WSRoomMessageTriggerer interface {
-	TriggerUserMessage(to []uuid.UUID, response RoomResponse)
+type EventDelivery interface {
+	Deliver(to []uuid.UUID, event Event)
+	CloseSockets(ids []uuid.UUID)
 	CloseRoom(roomID RoomID)
 }
 
-type RoomEvent struct {
-	RequestDate time.Time     `json:"requestDate"`
-	Type        RoomEventType `json:"type"`
-	Details     string        `json:"details"`
+type Event struct {
+	Type EventType `json:"type"`
+	Data any       `json:"data"`
 }
 
-type RoomEventType string
+type EventType string
 
 const (
-	RoomEventTypeReflect    RoomEventType = "reflect"
-	RoomEventTypeDisconnect RoomEventType = "disconnect"
+	EventRoomJoined  EventType = "room.joined"
+	EventRoomMembers EventType = "room.members"
 )
 
-type ReflectEventData struct {
-	VideoId         string `json:"videoId"`
-	PlaybackState   int    `json:"playbackState"`
-	PlaybackSeconds int    `json:"playbackSeconds"`
+type RoomJoined struct {
+	RoomID      RoomID     `json:"roomId"`
+	Name        string     `json:"name"`
+	MemberID    uuid.UUID  `json:"memberId"`
+	Members     []Member   `json:"members"`
+	Policy      RoomPolicy `json:"policy"`
+	Queue       QueueState `json:"queue"`
+	Broadcaster Assignment `json:"broadcaster"`
 }
 
-type RoomResponse struct {
-	Type    RoomResponseType `json:"type"`
-	Details any              `json:"details"`
+type RoomMembers struct {
+	Members []Member `json:"members"`
 }
 
-type RoomResponseType string
-
-const (
-	// Internal requests that are managed from the server
-	RoomResponseTypeInitConnection       RoomResponseType = "initConnection"
-	RoomResponseTypeGetNextAvailableHost RoomResponseType = "getNextAvailableHost"
-	RoomResponseTypeUpdateWatchers       RoomResponseType = "updateWatchers"
-
-	// User sent events
-	RoomResponseTypeReflect    RoomResponseType = "reflect"
-	RoomResponseTypeDisconnect RoomResponseType = "disconnect"
-)
-
-type RoomResponseDetailsInitConnection struct {
-	IsOwner    bool        `json:"isOwner"`
-	IsHost     bool        `json:"isHost"`
-	Reflection *VideoState `json:"reflection"`
+type Assignment struct {
+	MemberID *uuid.UUID `json:"memberId"`
+	Term     int        `json:"term"`
 }
 
-type RoomResponseDetailsUpdateWatchers struct {
-	Watchers []RawWatcher
+type QueueState struct {
+	Queue        []QueueEntry `json:"queue"`
+	QueueVersion int          `json:"queueVersion"`
 }
 
-type RawWatcher struct {
-	PublicId string `json:"publicId"`
-	IsHost   bool   `json:"isHost"`
-	IsOwner  bool   `json:"isOwner"`
-	IsActive bool   `json:"isActive"`
+type QueueEntry struct {
+	QueuedBy uuid.UUID `json:"queuedBy"`
+	Video    Video     `json:"video"`
 }
 
-func (r *Room) reflect(from model.PrivateID, eventData ReflectEventData, requestDate time.Time) {
-	if len(eventData.VideoId) == 0 || requestDate.IsZero() || len(from) == 0 {
-		return
+type Video struct {
+	YouTubeID string `json:"youtubeId"`
+}
+
+type RoomPolicy struct {
+	Queue    QueuePolicy    `json:"queue"`
+	Playback PlaybackPolicy `json:"playback"`
+}
+
+type QueuePolicy struct {
+	Add     string `json:"add"`
+	Remove  string `json:"remove"`
+	Reorder string `json:"reorder"`
+}
+
+type PlaybackPolicy struct {
+	Control string `json:"control"`
+	Skip    string `json:"skip"`
+}
+
+func defaultPolicy() RoomPolicy {
+	return RoomPolicy{
+		Queue:    QueuePolicy{Add: "none", Remove: "none", Reorder: "none"},
+		Playback: PlaybackPolicy{Control: "none", Skip: "none"},
 	}
-
-	if from != r.owner {
-		return
-	}
-
-	r.latestReflection = &VideoState{
-		VideoId:         eventData.VideoId,
-		PlaybackState:   eventData.PlaybackState,
-		PlaybackSeconds: eventData.PlaybackSeconds,
-		From:            from,
-		At:              requestDate,
-	}
-
-	r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{
-		Type:    RoomResponseTypeReflect,
-		Details: r.latestReflection,
-	})
 }
 
-func (r *Room) updateWatchers() {
-	watcherList := make([]RawWatcher, 0, len(r.watchers))
-
-	for id, watcher := range r.watchers {
-		watcherList = append(watcherList, RawWatcher{
-			PublicId: watcher.PublicID,
-			IsActive: watcher.ID != uuid.Nil,
-			IsHost:   r.owner == id,
-			IsOwner:  r.owner == id,
-		})
-	}
-
-	r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{
-		Type: RoomResponseTypeUpdateWatchers,
-		Details: RoomResponseDetailsUpdateWatchers{
-			Watchers: watcherList,
-		},
+func (r *Room) publishMembers(members []Member, exclude uuid.UUID) {
+	r.delivery.Deliver(r.activeSockets(exclude), Event{
+		Type: EventRoomMembers, Data: RoomMembers{Members: members},
 	})
 }

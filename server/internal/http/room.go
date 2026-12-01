@@ -1,42 +1,50 @@
 package http
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
+	"strings"
 
 	"github.com/cowatch/internal/domain/room"
 	"github.com/cowatch/internal/model"
 )
 
-func (s *Server) createRoom(w http.ResponseWriter, r *http.Request) {
-	user := r.Context().Value(AuthContextKey{"user"}).(*model.User)
-
-	newRoom, err := room.NewRoom("Test room", user.Id, s)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		cErr := model.CErrAddDetails(model.CErrRoomFailedToInitialize, err.Error())
-		s.Send(w, nil, &cErr)
+func (s *Server) createRoom(w http.ResponseWriter, r *http.Request, user *model.User) {
+	var request struct {
+		Name string `json:"name"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		sendRoomError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
+	name := strings.TrimSpace(request.Name)
+	if name == "" {
+		sendRoomError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	created, err := s.registerRoom(name, user)
+	if err != nil {
+		sendRoomError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	sendRoomJSON(w, http.StatusCreated, struct {
+		RoomID room.RoomID `json:"roomId"`
+	}{created.RoomID})
+}
 
+func (s *Server) registerRoom(name string, user *model.User) (*room.Room, error) {
+	newRoom, err := room.NewRoom(name, user, s)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	s.rooms[newRoom.RoomID] = newRoom
 	s.mu.Unlock()
 	go newRoom.RunEventLoop()
 
-	s.Send(w, newRoom, nil)
-}
-
-func (s *Server) getRoom(w http.ResponseWriter, r *http.Request) {
-	roomID := room.RoomID(r.PathValue("roomId"))
-	requestedRoom, exists := s.findRoom(roomID)
-
-	if !exists {
-		w.WriteHeader(http.StatusNotFound)
-		s.Send(w, nil, &model.CErrRoomDoesNotExist)
-		return
-	}
-
-	s.Send(w, requestedRoom, nil)
+	return newRoom, nil
 }
 
 func (s *Server) findRoom(id room.RoomID) (*room.Room, bool) {

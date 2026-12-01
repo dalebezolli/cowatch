@@ -3,29 +3,49 @@ package http
 import (
 	"encoding/json"
 	"log"
+	"time"
 
 	"github.com/cowatch/internal/domain/room"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
-func (s *Server) TriggerUserMessage(to []uuid.UUID, response room.RoomResponse) {
-	data, err := json.Marshal(response)
-	if err != nil {
-		log.Printf("Encode room response: %v", err)
+func (s *Server) Deliver(to []uuid.UUID, event room.Event) {
+	if len(to) == 0 {
 		return
 	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("Encode room event: %v", err)
+		return
+	}
+
 	for _, id := range to {
-		s.mu.RLock()
-		watcher := s.watchers[id]
-		s.mu.RUnlock()
-		if watcher == nil {
+		socket := s.findSocket(id)
+		if socket == nil {
 			continue
 		}
-		if err := watcher.conn.WriteMessage(websocket.TextMessage, data); err != nil || response.Type == room.RoomResponseTypeDisconnect {
-			watcher.conn.Close()
+		if err := socket.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			socket.conn.Close()
 		}
 	}
+}
+
+func (s *Server) CloseSockets(ids []uuid.UUID) {
+	for _, id := range ids {
+		socket := s.findSocket(id)
+		if socket == nil {
+			continue
+		}
+		socket.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(pongWait))
+		socket.conn.Close()
+	}
+}
+
+func (s *Server) findSocket(id uuid.UUID) *roomSocket {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sockets[id]
 }
 
 func (s *Server) CloseRoom(roomID room.RoomID) {

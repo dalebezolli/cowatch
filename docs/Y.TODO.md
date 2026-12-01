@@ -9,7 +9,7 @@ For each change, settle the relevant behavior in the spec and write a short acce
 ## 1. Room lifecycle
 
 - [x] Make one room loop own in-memory membership and lifecycle changes. Keep the room registry and socket I/O in the HTTP/WebSocket layer.
-- [ ] Implement create and join on the documented endpoints with `cowatch.v1.json`. Supply identity in integration tests while auth is being decided. Resolve creator ownership before exposing room creation.
+- [x] Implement create and join on the documented endpoints with `cowatch.v1.json`. Verify that a viewer joining first sees the creator's reserved owner slot and that the creator reclaims it on join.
 - [ ] Give each socket one writer, a bounded outbound queue, and cleanup that runs once. Route heartbeat and delivery without blocking the room loop.
 - [ ] Implement disconnect, reservation, reconnect, explicit leave, ownership transfer, and expiry. Reject pending and late traffic from replaced sockets.
 - [ ] Verify create → join → disconnect → reconnect → leave against a local server over HTTP and WebSocket with a supplied test identity. Check concurrent joins, ownership transfer, and both expiry timers. In a full room, a reconnect reclaims its reserved slot. Closing a replaced socket leaves the new one active. Run `go test -race ./internal/...` from `server/`.

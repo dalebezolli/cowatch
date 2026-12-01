@@ -1,7 +1,7 @@
 package room
 
 import (
-	"time"
+	"errors"
 
 	"github.com/cowatch/internal/model"
 	"github.com/google/uuid"
@@ -9,41 +9,38 @@ import (
 
 type RoomID string
 
+const MaxMembers = 100
+
+var (
+	ErrRoomFull   = errors.New("room is full")
+	ErrRoomClosed = errors.New("room is closed")
+)
+
 type Room struct {
 	Name   string `json:"name"`
 	RoomID RoomID `json:"id"`
 
-	watchers         map[model.PrivateID]Connection
-	playlist         []*VideoDetails
-	latestReflection *VideoState
-	owner            model.PrivateID
+	members      map[model.PrivateID]Member
+	pendingJoins map[model.PrivateID]int
 
-	commands     chan func()
-	done         chan struct{}
-	eventManager WSRoomMessageTriggerer
+	commands chan func()
+	done     chan struct{}
+	delivery EventDelivery
 }
 
-type Connection struct {
-	ID        uuid.UUID
-	PrivateID model.PrivateID
-	PublicID  string
+type Member struct {
+	ID              uuid.UUID `json:"id"`
+	Name            string    `json:"name"`
+	Icon            string    `json:"icon"`
+	IsRoomOwner     bool      `json:"isRoomOwner"`
+	IsAdministrator bool      `json:"isAdministrator"`
+	Presence        string    `json:"presence"`
+	LatencyMs       *int      `json:"latencyMs"`
+	socketID        uuid.UUID
 }
 
-type VideoDetails struct {
-	VideoID  string
-	QueuedBy model.PrivateID
-}
-
-type VideoState struct {
-	VideoId         string          `json:"videoId"`
-	PlaybackState   int             `json:"playbackState"`
-	PlaybackSeconds int             `json:"playbackSeconds"`
-	From            model.PrivateID `json:"-"`
-	At              time.Time       `json:"sentAt"`
-}
-
-func NewRoom(name string, owner model.PrivateID, eventManager WSRoomMessageTriggerer) (*Room, error) {
-	if owner == "" {
+func NewRoom(name string, creator *model.User, delivery EventDelivery) (*Room, error) {
+	if creator == nil || creator.Id == "" {
 		return nil, model.ErrNoRoomOwnerDefined
 	}
 
@@ -51,61 +48,115 @@ func NewRoom(name string, owner model.PrivateID, eventManager WSRoomMessageTrigg
 		Name:   name,
 		RoomID: RoomID(uuid.NewString()),
 
-		watchers:         make(map[model.PrivateID]Connection),
-		playlist:         make([]*VideoDetails, 0, 10),
-		latestReflection: nil,
-		owner:            owner,
+		members:      map[model.PrivateID]Member{creator.Id: newMember(creator, true)},
+		pendingJoins: make(map[model.PrivateID]int),
 
-		commands:     make(chan func()),
-		done:         make(chan struct{}),
-		eventManager: eventManager,
+		commands: make(chan func()),
+		done:     make(chan struct{}),
+		delivery: delivery,
 	}
 
 	return room, nil
 }
 
-func (r *Room) AddUser(connection Connection) bool {
+func newMember(user *model.User, isOwner bool) Member {
+	return Member{
+		ID: uuid.New(), Name: user.Name, Icon: user.Icon,
+		IsRoomOwner: isOwner, Presence: "reserved",
+	}
+}
+
+func (r *Room) ReserveJoin(privateID model.PrivateID) error {
+	result := make(chan error, 1)
+	if !r.submit(func() {
+		if _, exists := r.members[privateID]; !exists && r.pendingJoins[privateID] == 0 {
+			occupied := len(r.members)
+			for id := range r.pendingJoins {
+				if _, exists := r.members[id]; !exists {
+					occupied++
+				}
+			}
+			if occupied >= MaxMembers {
+				result <- ErrRoomFull
+				return
+			}
+		}
+		r.pendingJoins[privateID]++
+		result <- nil
+	}) {
+		return ErrRoomClosed
+	}
+	return <-result
+}
+
+func (r *Room) CancelJoin(privateID model.PrivateID) {
+	r.submit(func() { r.releaseJoin(privateID) })
+}
+
+func (r *Room) releaseJoin(privateID model.PrivateID) {
+	if r.pendingJoins[privateID] <= 1 {
+		delete(r.pendingJoins, privateID)
+		return
+	}
+	r.pendingJoins[privateID]--
+}
+
+func (r *Room) Join(user *model.User, socketID uuid.UUID) bool {
 	return r.submit(func() {
-		previous := r.watchers[connection.PrivateID]
-		r.watchers[connection.PrivateID] = connection
-		if previous.ID != uuid.Nil && previous.ID != connection.ID {
-			r.eventManager.TriggerUserMessage([]uuid.UUID{previous.ID}, RoomResponse{Type: RoomResponseTypeDisconnect})
+		r.releaseJoin(user.Id)
+		member, exists := r.members[user.Id]
+		if !exists {
+			member = newMember(user, false)
+		}
+		previous := member.socketID
+		member.socketID = socketID
+		member.Presence = "connected"
+		r.members[user.Id] = member
+		if previous != uuid.Nil && previous != socketID {
+			r.delivery.CloseSockets([]uuid.UUID{previous})
 		}
 
-		r.eventManager.TriggerUserMessage([]uuid.UUID{connection.ID}, RoomResponse{
-			Type: RoomResponseTypeInitConnection,
-			Details: RoomResponseDetailsInitConnection{
-				IsOwner:    connection.PrivateID == r.owner,
-				IsHost:     connection.PrivateID == r.owner,
-				Reflection: r.latestReflection,
+		members := r.memberList()
+		r.delivery.Deliver([]uuid.UUID{socketID}, Event{
+			Type: EventRoomJoined,
+			Data: RoomJoined{
+				RoomID: r.RoomID, Name: r.Name, MemberID: member.ID, Members: members,
+				Policy: defaultPolicy(), Queue: QueueState{Queue: []QueueEntry{}},
 			},
 		})
-		r.updateWatchers()
+		r.publishMembers(members, socketID)
 	})
 }
 
-func (r *Room) RemoveUser(connection Connection) {
+func (r *Room) Disconnect(privateID model.PrivateID, socketID uuid.UUID) {
 	r.submit(func() {
-		if r.watchers[connection.PrivateID].ID != connection.ID {
+		member := r.members[privateID]
+		if member.socketID != socketID {
 			return
 		}
-		connection.ID = uuid.Nil
-		r.watchers[connection.PrivateID] = connection
-		if r.latestReflection != nil && connection.PrivateID == r.latestReflection.From {
-			r.eventManager.TriggerUserMessage(r.activeConnections(), RoomResponse{
-				Type: RoomResponseTypeGetNextAvailableHost,
-			})
-		}
-		r.updateWatchers()
+		member.socketID = uuid.Nil
+		member.Presence = "reserved"
+		member.IsAdministrator = false
+		member.LatencyMs = nil
+		r.members[privateID] = member
+		r.publishMembers(r.memberList(), uuid.Nil)
 	})
 }
 
-func (r *Room) activeConnections() []uuid.UUID {
-	connections := make([]uuid.UUID, 0, len(r.watchers))
-	for _, watcher := range r.watchers {
-		if watcher.ID != uuid.Nil {
-			connections = append(connections, watcher.ID)
+func (r *Room) memberList() []Member {
+	members := make([]Member, 0, len(r.members))
+	for _, member := range r.members {
+		members = append(members, member)
+	}
+	return members
+}
+
+func (r *Room) activeSockets(exclude uuid.UUID) []uuid.UUID {
+	sockets := make([]uuid.UUID, 0, len(r.members))
+	for _, member := range r.members {
+		if member.socketID != uuid.Nil && member.socketID != exclude {
+			sockets = append(sockets, member.socketID)
 		}
 	}
-	return connections
+	return sockets
 }

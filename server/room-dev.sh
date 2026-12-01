@@ -6,7 +6,7 @@ ws_url="ws://127.0.0.1:${COWATCH_DEV_PORT:-9090}"
 auth_header="Authorization: Bearer local-dev-token"
 
 usage() {
-  printf 'Usage: %s seed <test-db> | create | g679e7a36-43ac-4d20-bb25-94876954a900679e7a36-43ac-4d20-bb25-94876954a900679e7a36-43ac-4d20-bb25-94876954a900679e7a36-43ac-4d20-bb25-94876954a900679e7a36-43ac-4d20-bb25-94876954a900679e7a36-43ac-4d20-bb25-94876954a900679e7a36-43ac-4d20-bb25-94876954a900et <room-id> | join <room-id>\n' "$0" >&2
+  printf 'Usage: %s seed <test-db> | create [name] | join <room-id>\n' "$0" >&2
   exit 2
 }
 
@@ -21,17 +21,14 @@ case "${1:-}" in
     "
     ;;
   create)
-    [[ $# -eq 1 ]] || usage
-    curl -sS --fail-with-body -X POST -H "$auth_header" "$http_url/api/room" |
+    [[ $# -le 2 ]] || usage
+    jq -nc --arg name "${2:-Test room}" '{name: $name}' |
+      curl -sS --fail-with-body -H "$auth_header" -H 'Content-Type: application/json' --data-binary @- "$http_url/api/rooms" |
       jq
-    ;;
-  get)
-    [[ $# -eq 2 ]] || usage
-    curl -sS --fail-with-body "$http_url/api/room/$2" | jq
     ;;
   join)
     [[ $# -eq 2 ]] || usage
-    exec npx --yes wscat -c "$ws_url/api/connect/$2" -H "$auth_header"
+   exec npx --yes wscat -c "$ws_url/api/rooms/$2/connect" -s cowatch.v1.json -H "$auth_header"
     ;;
   *)
     usage

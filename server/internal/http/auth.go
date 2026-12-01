@@ -1,21 +1,13 @@
 package http
 
 import (
-	"context"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 
 	"github.com/cowatch/internal/model"
 	"github.com/cowatch/internal/repository"
 )
-
-type AuthContextKey struct {
-	name string
-}
-
-func (a *AuthContextKey) String() string { return "cowatch/auth context value " + a.name }
 
 func (s *Server) auth(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Authorization") == "" {
@@ -97,27 +89,23 @@ func (s *Server) authConfirmOverWebsocket(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) middlewareIsAuthenticated(next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) roomHandler(method string, next func(http.ResponseWriter, *http.Request, *model.User)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "" {
-			log.Println("Attempted to resolve request but it's missing the authorization header")
-			cErr := model.CErrAddDetails(model.CErrAuthMissingAuthorizationHeader, "missing private id")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			s.Send(w, nil, &cErr)
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			sendRoomError(w, http.StatusMethodNotAllowed, "method_not_allowed")
 			return
 		}
-
-		privateId := model.PrivateID(strings.TrimLeft(r.Header.Get("Authorization"), "Bearer "))
-		user := s.authService.Authenticate(privateId)
+		credentials := strings.Fields(r.Header.Get("Authorization"))
+		if len(credentials) != 2 || !strings.EqualFold(credentials[0], "Bearer") {
+			sendRoomError(w, http.StatusUnauthorized, "unauthenticated")
+			return
+		}
+		user := s.authService.Authenticate(model.PrivateID(credentials[1]))
 		if user == nil {
-			log.Printf("Attempted to resolve request but no user could be found for the key: %s\n", privateId)
-			cErr := model.CErrAddDetails(model.CErrAuthFailedToGetAuthUser, "user does not exist")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			s.Send(w, nil, &cErr)
+			sendRoomError(w, http.StatusUnauthorized, "unauthenticated")
 			return
 		}
-
-		req := r.WithContext(context.WithValue(r.Context(), AuthContextKey{"user"}, user))
-		next(w, req)
+		next(w, r, user)
 	}
 }

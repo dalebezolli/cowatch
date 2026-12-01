@@ -46,24 +46,12 @@ Document events use `CowatchClient:<event>` toward core and `CowatchCore:<event>
 
 ## `cmd/server` API
 
-| Schema | Fields |
-| --- | --- |
-| HTTP room | `{id, name}`, with a UUID room ID. The room loop owns membership, activity expiry, and the latest reflection. The room also stores its owner and playlist. |
-| Watcher connection | Socket, room, authenticated identity, and a stop signal for the ping loop. The HTTP server indexes sockets by socket ID. |
-| User | JSON `{id, publicId, email, name, icon}`. The Go model also stores auth ID, creation time and tester status. |
-| Watcher roster item | `{publicId, isHost, isOwner, isActive}`. `publicId` comes from the authenticated user's public profile. |
-| Playback | `{videoId, playbackState, playbackSeconds}`, with integer state and seconds. The response adds `sentAt`; the domain also tracks the sender. |
-| Playlist entry | `VideoID`, `QueuedBy`. Domain methods add, remove and read queue entries. |
-| Envelopes | HTTP `{data, error}`. Room socket input `{type, details, requestDate}`, with JSON text in `details`. The server identifies the sender from the socket. Output `{type, details}`, with structured data or null. |
+- `POST /api/rooms` creates a named room and reserves the creator's owner slot.
+- `GET /api/rooms/{roomId}/connect` uses Bearer authentication and the `cowatch.v1.json` subprotocol. The joining socket receives `room.joined`. Existing members receive `room.members`.
+- The room loop owns membership and replaces an older socket for the same member. The server sends WebSocket Ping frames every 10 seconds, with a 15-second read deadline renewed on Pong.
+- Room events currently cover admission and roster updates. Queue, policy, and broadcaster fields carry initial values. The current room inactivity timer is 10 minutes.
+- The Google OAuth flow uses `/api/auth/init` for the login socket, `GET /api/auth/redirect` for the provider URL, `GET /api/auth/callback` for the OAuth callback, and `GET /api/auth` for credential lookup.
 
-| Flow | Events and effects |
-| --- | --- |
-| Auth | Socket `/api/auth/init` → `{data: processID, error: null}`. `GET /api/auth/redirect?process-id=…` returns the provider URL. `GET /api/auth/callback` processes code and state and relays the user as raw JSON to the auth socket, then closes it. `GET /api/auth` looks up a user from the Authorization header. |
-| Create / read | Authenticated `POST /api/room` creates a room named `Test room`, grants the creator host status and starts its event loop. `GET /api/room/{roomId}` returns the HTTP room. |
-| Join | Authenticated socket `/api/connect/{roomId}` marks the watcher active. The loop replaces their previous socket in this room and sends `initConnection {isOwner, isHost, reflection}` to the newcomer, then `updateWatchers {Watchers: [...]}` to active watchers. |
-| Playback | `reflect` → `reflect` with the latest playback state to active watchers. The server requires the room creator's current socket, a video ID, and a request date. |
-| Leave / failover | `disconnect` → `disconnect` to the requester and socket cleanup. Read failure also triggers cleanup. The watcher becomes inactive. If they sent the latest reflection, the loop broadcasts `getNextAvailableHost` with null details before `updateWatchers`. Host selection has no completion event. |
-| Heartbeat / expiry | WebSocket Ping control frames every 10 seconds, with Pong extending the 15-second read deadline. After 10 minutes without a room event, the loop sends `disconnect` to active watchers and drops the room. |
-| Domain-only actions | Playlist operations have no HTTP route or room event. |
+See [Protocol](2.PROTOCOL.md) for v1 payloads and planned flows.
 
-[API entry](../server/cmd/server/main.go) · [Routes](../server/internal/http/server.go) · [Room domain](../server/internal/domain/room/room.go) · [Events](../server/internal/domain/room/events.go) · [Watcher lifecycle](../server/internal/http/watcher.go) · [Socket output](../server/internal/http/websocket.go) · [Auth](../server/internal/http/auth.go) · [Auth relay](../server/internal/service/auth_relay.go)
+[API entry](../server/cmd/server/main.go) · [Routes](../server/internal/http/server.go) · [Room domain](../server/internal/domain/room/room.go) · [Events](../server/internal/domain/room/events.go) · [Room socket](../server/internal/http/room_socket.go) · [Socket output](../server/internal/http/websocket.go) · [Auth](../server/internal/http/auth.go) · [Auth relay](../server/internal/service/auth_relay.go)

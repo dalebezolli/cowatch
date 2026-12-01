@@ -19,7 +19,7 @@ type Server struct {
 
 	authService *service.AuthService
 	mu          sync.RWMutex
-	watchers    map[uuid.UUID]*Watcher
+	sockets     map[uuid.UUID]*roomSocket
 	rooms       map[room.RoomID]*room.Room
 }
 
@@ -36,13 +36,12 @@ func NewServer(authService *service.AuthService, address string) (*Server, error
 
 		authService: authService,
 
-		watchers: make(map[uuid.UUID]*Watcher),
-		rooms:    make(map[room.RoomID]*room.Room),
+		sockets: make(map[uuid.UUID]*roomSocket),
+		rooms:   make(map[room.RoomID]*room.Room),
 	}
 
-	mux.HandleFunc("POST /api/room", s.middlewareIsAuthenticated(s.createRoom))
-	mux.HandleFunc("GET /api/room/{roomId}", s.getRoom)
-	mux.HandleFunc("/api/connect/{roomId}", s.middlewareIsAuthenticated(s.connectToRoom))
+	mux.HandleFunc("/api/rooms", s.roomHandler(http.MethodPost, s.createRoom))
+	mux.HandleFunc("/api/rooms/{roomId}/connect", s.roomHandler(http.MethodGet, s.joinRoom))
 
 	mux.HandleFunc("GET /api/auth", s.auth)
 	mux.HandleFunc("GET /api/auth/redirect", s.authRedirectToProvider)
@@ -67,4 +66,16 @@ func (s *Server) Send(w http.ResponseWriter, data any, error *model.CowatchError
 		Data:  data,
 		Error: error,
 	})
+}
+
+func sendRoomJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(data)
+}
+
+func sendRoomError(w http.ResponseWriter, status int, code string) {
+	sendRoomJSON(w, status, struct {
+		ErrorCode string `json:"errorCode"`
+	}{code})
 }
