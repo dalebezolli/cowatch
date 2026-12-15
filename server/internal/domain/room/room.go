@@ -2,6 +2,8 @@ package room
 
 import (
 	"errors"
+	"math/rand/v2"
+	"time"
 
 	"github.com/cowatch/internal/model"
 	"github.com/google/uuid"
@@ -22,6 +24,7 @@ type Room struct {
 
 	members      map[model.PrivateID]Member
 	pendingJoins map[model.PrivateID]int
+	nextDeadline time.Time
 
 	commands chan func()
 	done     chan struct{}
@@ -37,6 +40,7 @@ type Member struct {
 	Presence        string    `json:"presence"`
 	LatencyMs       *int      `json:"latencyMs"`
 	socketID        uuid.UUID
+	reservedUntil   time.Time
 }
 
 func NewRoom(name string, creator *model.User, delivery EventDelivery) (*Room, error) {
@@ -44,12 +48,14 @@ func NewRoom(name string, creator *model.User, delivery EventDelivery) (*Room, e
 		return nil, model.ErrNoRoomOwnerDefined
 	}
 
+	owner := newMember(creator, true)
 	room := &Room{
 		Name:   name,
 		RoomID: RoomID(uuid.NewString()),
 
-		members:      map[model.PrivateID]Member{creator.Id: newMember(creator, true)},
+		members:      map[model.PrivateID]Member{creator.Id: owner},
 		pendingJoins: make(map[model.PrivateID]int),
+		nextDeadline: owner.reservedUntil,
 
 		commands: make(chan func()),
 		done:     make(chan struct{}),
@@ -62,7 +68,7 @@ func NewRoom(name string, creator *model.User, delivery EventDelivery) (*Room, e
 func newMember(user *model.User, isOwner bool) Member {
 	return Member{
 		ID: uuid.New(), Name: user.Name, Icon: user.Icon,
-		IsRoomOwner: isOwner, Presence: "reserved",
+		IsRoomOwner: isOwner, Presence: "reserved", reservedUntil: time.Now().Add(reservationTime),
 	}
 }
 
@@ -105,13 +111,27 @@ func (r *Room) Join(user *model.User, socketID uuid.UUID) bool {
 	return r.submit(func() {
 		r.releaseJoin(user.Id)
 		member, exists := r.members[user.Id]
+		wasEmpty := len(r.members) == 0
+		wasNextReservation := exists && !member.reservedUntil.IsZero() && member.reservedUntil.Equal(r.nextDeadline)
 		if !exists {
 			member = newMember(user, false)
 		}
+		member.reservedUntil = time.Time{}
+		member.IsRoomOwner = true
+		for id, other := range r.members {
+			if id != user.Id && other.IsRoomOwner {
+				member.IsRoomOwner = false
+				break
+			}
+		}
 		previous := member.socketID
+		member.LatencyMs = nil
 		member.socketID = socketID
 		member.Presence = "connected"
 		r.members[user.Id] = member
+		if wasEmpty || wasNextReservation {
+			r.refreshReservationDeadline()
+		}
 		if previous != uuid.Nil && previous != socketID {
 			r.delivery.CloseSockets([]uuid.UUID{previous})
 		}
@@ -136,9 +156,11 @@ func (r *Room) Disconnect(privateID model.PrivateID, socketID uuid.UUID) {
 		}
 		member.socketID = uuid.Nil
 		member.Presence = "reserved"
+		member.reservedUntil = time.Now().Add(reservationTime)
 		member.IsAdministrator = false
 		member.LatencyMs = nil
 		r.members[privateID] = member
+		r.scheduleReservation(member.reservedUntil)
 		r.publishMembers(r.memberList(), uuid.Nil)
 	})
 }
@@ -159,4 +181,34 @@ func (r *Room) activeSockets(exclude uuid.UUID) []uuid.UUID {
 		}
 	}
 	return sockets
+}
+
+func (r *Room) exit(id model.PrivateID) {
+	owner := r.members[id].IsRoomOwner
+	delete(r.members, id)
+	if len(r.members) == 0 {
+		r.nextDeadline = time.Now().Add(emptyRoomTime)
+		return
+	}
+	if !owner {
+		return
+	}
+	var candidates []model.PrivateID
+	for id, member := range r.members {
+		if member.socketID == uuid.Nil {
+			continue
+		}
+		if member.IsAdministrator {
+			member.IsRoomOwner = true
+			r.members[id] = member
+			return
+		}
+		candidates = append(candidates, id)
+	}
+	if len(candidates) > 0 {
+		id := candidates[rand.IntN(len(candidates))]
+		member := r.members[id]
+		member.IsRoomOwner = true
+		r.members[id] = member
+	}
 }

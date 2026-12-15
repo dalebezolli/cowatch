@@ -1,42 +1,6 @@
 package room
 
-import (
-	"time"
-
-	"github.com/google/uuid"
-)
-
-const roomInactivityTime = 10 * time.Minute
-
-func (r *Room) RunEventLoop() {
-	defer func() {
-		close(r.done)
-		r.delivery.CloseRoom(r.RoomID)
-	}()
-
-	timer := time.NewTimer(roomInactivityTime)
-	defer timer.Stop()
-
-	for {
-		select {
-		case apply := <-r.commands:
-			apply()
-			timer.Reset(roomInactivityTime)
-		case <-timer.C:
-			r.delivery.CloseSockets(r.activeSockets(uuid.Nil))
-			return
-		}
-	}
-}
-
-func (r *Room) submit(apply func()) bool {
-	select {
-	case r.commands <- apply:
-		return true
-	case <-r.done:
-		return false
-	}
-}
+import "github.com/google/uuid"
 
 type EventDelivery interface {
 	Deliver(to []uuid.UUID, event Event)
