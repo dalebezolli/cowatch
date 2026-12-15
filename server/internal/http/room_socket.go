@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,11 +24,23 @@ type roomSocket struct {
 	done      chan struct{}
 	stopOnce  sync.Once
 	outbound  chan outboundMessage
+
+	heartbeatMu  sync.Mutex
+	pingSequence uint64
+	pendingPings []roomPing
 }
+
+type roomPing struct {
+	payload string
+	sentAt  time.Time
+}
+
+var errPongTimeout = errors.New("room heartbeat timed out")
 
 const (
 	roomSubprotocol = "cowatch.v1.json"
 	maxRoomMessage  = 512
+	decimalBase     = 10
 	pingPeriod      = 10 * time.Second
 	pongWait        = 15 * time.Second
 	socketWriteWait = 15 * time.Second
@@ -97,10 +110,7 @@ func (s *Server) readPump(socket *roomSocket) {
 	defer s.closeRoomSocket(socket)
 
 	socket.conn.SetReadLimit(maxRoomMessage)
-	socket.conn.SetReadDeadline(time.Now().Add(pingPeriod + pongWait))
-	socket.conn.SetPongHandler(func(string) error {
-		return socket.conn.SetReadDeadline(time.Now().Add(pongWait))
-	})
+	socket.conn.SetPongHandler(socket.handlePong)
 
 	leaving := false
 
@@ -146,7 +156,7 @@ func (socket *roomSocket) writePump() {
 		case <-socket.done:
 			return
 		case <-ticker.C:
-			if err := socket.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(socketWriteWait)); err != nil {
+			if err := socket.sendPing(); err != nil {
 				return
 			}
 		case message := <-socket.outbound:
@@ -164,6 +174,14 @@ func (socket *roomSocket) writePump() {
 }
 
 func (socket *roomSocket) awaitCloseReply() {
+	socket.heartbeatMu.Lock()
+	socket.pendingPings = nil
+	err := socket.conn.NetConn().SetReadDeadline(time.Time{})
+	socket.heartbeatMu.Unlock()
+	if err != nil {
+		return
+	}
+
 	payload := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 	if err := socket.conn.WriteControl(websocket.CloseMessage, payload, time.Now().Add(socketWriteWait)); err != nil {
 		return
@@ -175,6 +193,65 @@ func (socket *roomSocket) awaitCloseReply() {
 	case <-socket.done:
 	case <-timer.C:
 	}
+}
+
+func (socket *roomSocket) sendPing() error {
+	socket.heartbeatMu.Lock()
+
+	now := time.Now()
+	if socket.pongOverdue(now) {
+		socket.heartbeatMu.Unlock()
+		return errPongTimeout
+	}
+
+	socket.pingSequence++
+	payload := strconv.FormatUint(socket.pingSequence, decimalBase)
+	socket.pendingPings = append(socket.pendingPings, roomPing{payload: payload, sentAt: now})
+	deadline := socket.pendingPings[0].sentAt.Add(pongWait)
+	err := socket.conn.NetConn().SetReadDeadline(deadline)
+	socket.heartbeatMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	return socket.conn.WriteControl(websocket.PingMessage, []byte(payload), deadline)
+}
+
+func (socket *roomSocket) handlePong(payload string) error {
+	receivedAt := time.Now()
+	socket.heartbeatMu.Lock()
+	if socket.pongOverdue(receivedAt) {
+		socket.heartbeatMu.Unlock()
+		return errPongTimeout
+	}
+
+	index := slices.IndexFunc(socket.pendingPings, func(ping roomPing) bool {
+		return ping.payload == payload
+	})
+	if index == -1 {
+		socket.heartbeatMu.Unlock()
+		return nil
+	}
+
+	latency := receivedAt.Sub(socket.pendingPings[index].sentAt)
+	socket.pendingPings = slices.Delete(socket.pendingPings, 0, index+1)
+
+	var deadline time.Time
+	if len(socket.pendingPings) > 0 {
+		deadline = socket.pendingPings[0].sentAt.Add(pongWait)
+	}
+	err := socket.conn.NetConn().SetReadDeadline(deadline)
+	socket.heartbeatMu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	socket.room.RecordLatency(socket.privateID, socket.id, int(latency.Milliseconds()))
+	return nil
+}
+
+func (socket *roomSocket) pongOverdue(now time.Time) bool {
+	return len(socket.pendingPings) > 0 && !now.Before(socket.pendingPings[0].sentAt.Add(pongWait))
 }
 
 func (s *Server) closeRoomSocket(socket *roomSocket) {

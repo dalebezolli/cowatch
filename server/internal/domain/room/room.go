@@ -148,6 +148,19 @@ func (r *Room) Join(user *model.User, socketID uuid.UUID) bool {
 	})
 }
 
+func (r *Room) RecordLatency(privateID model.PrivateID, socketID uuid.UUID, latencyMs int) {
+	r.submit(func() {
+		member, exists := r.members[privateID]
+		isCurrentSocket := exists && member.socketID == socketID
+		if !isCurrentSocket {
+			return
+		}
+
+		member.LatencyMs = &latencyMs
+		r.members[privateID] = member
+	})
+}
+
 func (r *Room) Disconnect(privateID model.PrivateID, socketID uuid.UUID) {
 	r.submit(func() {
 		member := r.members[privateID]
