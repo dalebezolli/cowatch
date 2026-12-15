@@ -3,42 +3,54 @@ package http
 import (
 	"encoding/json"
 	"log"
-	"time"
 
 	"github.com/cowatch/internal/domain/room"
 	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
 )
 
+type outboundMessage struct {
+	data  []byte
+	final bool
+}
+
 func (s *Server) Deliver(to []uuid.UUID, event room.Event) {
+	s.enqueue(to, event, false)
+}
+
+func (s *Server) Finish(id uuid.UUID, event room.Event) {
+	s.enqueue([]uuid.UUID{id}, event, true)
+}
+
+func (s *Server) enqueue(to []uuid.UUID, event room.Event, final bool) {
 	if len(to) == 0 {
 		return
 	}
+
 	data, err := json.Marshal(event)
 	if err != nil {
 		log.Printf("Encode room event: %v", err)
+		if final {
+			s.CloseSockets(to)
+		}
 		return
 	}
 
 	for _, id := range to {
-		socket := s.findSocket(id)
-		if socket == nil {
-			continue
-		}
-		if err := socket.conn.WriteMessage(websocket.TextMessage, data); err != nil {
-			socket.conn.Close()
+		if socket := s.findSocket(id); socket != nil {
+			select {
+			case socket.outbound <- outboundMessage{data, final}:
+			default:
+				socket.stop()
+			}
 		}
 	}
 }
 
 func (s *Server) CloseSockets(ids []uuid.UUID) {
 	for _, id := range ids {
-		socket := s.findSocket(id)
-		if socket == nil {
-			continue
+		if socket := s.findSocket(id); socket != nil {
+			socket.stop()
 		}
-		socket.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(pongWait))
-		socket.conn.Close()
 	}
 }
 

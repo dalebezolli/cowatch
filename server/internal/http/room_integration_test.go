@@ -2,8 +2,11 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,13 +20,14 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
-func TestCreateRoomReservesCreatorSlot(t *testing.T) {
+func createTestRoom(t *testing.T, identities ...model.PrivateID) (string, room.RoomID) {
+	t.Helper()
 	users, err := repository.NewUserRepo(filepath.Join(t.TempDir(), "users.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(users.Close)
-	for _, id := range []model.PrivateID{"test-owner", "test-viewer"} {
+	for _, id := range append(identities, "test-owner", "test-viewer") {
 		if err := users.Insert(&model.User{
 			Id: id, PublicId: string(id) + "-account", AuthId: string(id) + "-auth",
 			Email: string(id) + "@example.test", Name: string(id),
@@ -65,33 +69,38 @@ func TestCreateRoomReservesCreatorSlot(t *testing.T) {
 	}
 
 	socketURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/rooms/" + string(created.RoomID) + "/connect"
-	join := func(identity string) (*websocket.Conn, room.RoomJoined) {
-		t.Helper()
-		dialer := websocket.Dialer{Subprotocols: []string{"cowatch.v1.json"}, HandshakeTimeout: 3 * time.Second}
-		socket, resp, err := dialer.Dial(socketURL, http.Header{"Authorization": {"Bearer " + identity}})
-		if err != nil {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { socket.Close() })
-		if socket.Subprotocol() != "cowatch.v1.json" {
-			t.Fatalf("negotiated %q", socket.Subprotocol())
-		}
-		socket.SetReadDeadline(time.Now().Add(3 * time.Second))
-		var event struct {
-			Type string          `json:"type"`
-			Data room.RoomJoined `json:"data"`
-		}
-		if err := socket.ReadJSON(&event); err != nil || event.Type != "room.joined" {
-			t.Fatalf("first event = %+v, error = %v", event, err)
-		}
-		return socket, event.Data
-	}
+	return socketURL, created.RoomID
+}
 
-	viewerSocket, viewer := join("test-viewer")
-	if viewer.RoomID != created.RoomID || viewer.Name != "Movie night" || len(viewer.Members) != 2 {
+func joinTestRoom(t *testing.T, socketURL, identity string) (*websocket.Conn, room.RoomJoined) {
+	t.Helper()
+	dialer := websocket.Dialer{Subprotocols: []string{"cowatch.v1.json"}, HandshakeTimeout: 3 * time.Second}
+	socket, resp, err := dialer.Dial(socketURL, http.Header{"Authorization": {"Bearer " + identity}})
+	if err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { socket.Close() })
+	if socket.Subprotocol() != "cowatch.v1.json" {
+		t.Fatalf("negotiated %q", socket.Subprotocol())
+	}
+	socket.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var event struct {
+		Type string          `json:"type"`
+		Data room.RoomJoined `json:"data"`
+	}
+	if err := socket.ReadJSON(&event); err != nil || event.Type != "room.joined" {
+		t.Fatalf("first event = %+v, error = %v", event, err)
+	}
+	return socket, event.Data
+}
+
+func TestRoomLifecycle(t *testing.T) {
+	socketURL, roomID := createTestRoom(t)
+	viewerSocket, viewer := joinTestRoom(t, socketURL, "test-viewer")
+	if viewer.RoomID != roomID || viewer.Name != "Movie night" || len(viewer.Members) != 2 {
 		t.Fatalf("viewer joined = %+v", viewer)
 	}
 	var reservedOwner room.Member
@@ -103,21 +112,98 @@ func TestCreateRoomReservesCreatorSlot(t *testing.T) {
 	if reservedOwner.Presence != "reserved" || viewer.MemberID == reservedOwner.ID {
 		t.Fatalf("viewer joined before creator, reserved owner = %+v", reservedOwner)
 	}
-	_, owner := join("test-owner")
+	ownerSocket, owner := joinTestRoom(t, socketURL, "test-owner")
 	if owner.MemberID != reservedOwner.ID {
 		t.Fatalf("creator member ID = %v, want %v", owner.MemberID, reservedOwner.ID)
 	}
+	checkOwner := func(presence string) {
+		t.Helper()
+		members := readRoster(t, viewerSocket)
+		for _, member := range members {
+			if member.ID == owner.MemberID && member.IsRoomOwner && member.Presence == presence {
+				return
+			}
+		}
+		t.Fatalf("expected %s owner in %+v", presence, members)
+	}
+	checkOwner("connected")
+	ownerSocket.Close()
+	checkOwner("reserved")
+	resumed, restored := joinTestRoom(t, socketURL, "test-owner")
+	if restored.MemberID != owner.MemberID {
+		t.Fatal("reconnect changed member ID")
+	}
+	checkOwner("connected")
+	replacement, joined := joinTestRoom(t, socketURL, "test-owner")
+	if joined.MemberID != owner.MemberID {
+		t.Fatal("replacement changed member ID")
+	}
+	checkOwner("connected")
+	if _, _, err := resumed.ReadMessage(); err == nil {
+		t.Fatal("replaced socket still open")
+	}
+	resumed.Close()
+	if err := replacement.WriteMessage(websocket.TextMessage, []byte(`{"type":"room.leave","data":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	leaveTestRoom(t, replacement)
+	members := readRoster(t, viewerSocket)
+	if len(members) != 1 || members[0].ID != viewer.MemberID || !members[0].IsRoomOwner {
+		t.Fatalf("ownership did not transfer to viewer: %+v", members)
+	}
+	leaveTestRoom(t, viewerSocket)
+	_, rejoined := joinTestRoom(t, socketURL, "test-viewer")
+	if rejoined.MemberID == viewer.MemberID || len(rejoined.Members) != 1 || !rejoined.Members[0].IsRoomOwner {
+		t.Fatalf("expected a new owner after leave: %+v", rejoined)
+	}
+}
+
+func readRoster(t *testing.T, socket *websocket.Conn) []room.Member {
+	t.Helper()
 	var roster struct {
 		Type string           `json:"type"`
 		Data room.RoomMembers `json:"data"`
 	}
-	if err := viewerSocket.ReadJSON(&roster); err != nil || roster.Type != "room.members" {
-		t.Fatalf("viewer roster event = %+v, error = %v", roster, err)
+	if err := socket.ReadJSON(&roster); err != nil || roster.Type != "room.members" {
+		t.Fatalf("roster event = %+v, error = %v", roster, err)
 	}
-	for _, member := range roster.Data.Members {
-		if member.ID == reservedOwner.ID && member.IsRoomOwner && member.Presence == "connected" {
-			return
-		}
+	return roster.Data.Members
+}
+
+func leaveTestRoom(t *testing.T, socket *websocket.Conn) {
+	t.Helper()
+	if err := socket.WriteMessage(websocket.TextMessage, []byte(`{"type":"room.leave","requestId":"leave-1","data":{}}`)); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("creator did not reclaim the reserved owner slot: %+v", roster.Data.Members)
+	var result struct {
+		Type      string
+		RequestID string
+		Data      struct{ OK bool }
+	}
+	if err := socket.ReadJSON(&result); err != nil || result.Type != "result" || !result.Data.OK || result.RequestID != "leave-1" {
+		t.Fatalf("leave result = %+v, error = %v", result, err)
+	}
+	socket.SetCloseHandler(func(int, string) error { return nil })
+	if _, _, err := socket.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+		t.Fatalf("expected normal close after leave, got %v", err)
+	}
+
+	const closeReplyDelay = 50 * time.Millisecond
+	const tcpCloseWait = time.Second
+
+	conn := socket.NetConn()
+	var buffer [1]byte
+	conn.SetReadDeadline(time.Now().Add(closeReplyDelay))
+	if _, err := conn.Read(buffer[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected TCP to stay open until the Close reply, got %v", err)
+	}
+
+	reply := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
+	if err := socket.WriteControl(websocket.CloseMessage, reply, time.Now().Add(tcpCloseWait)); err != nil {
+		t.Fatal(err)
+	}
+	conn.SetReadDeadline(time.Now().Add(tcpCloseWait))
+	if _, err := conn.Read(buffer[:]); err != io.EOF {
+		t.Fatalf("expected TCP EOF after the Close reply, got %v", err)
+	}
 }

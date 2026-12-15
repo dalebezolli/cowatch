@@ -5,17 +5,20 @@ import "github.com/google/uuid"
 type EventDelivery interface {
 	Deliver(to []uuid.UUID, event Event)
 	CloseSockets(ids []uuid.UUID)
+	Finish(socketID uuid.UUID, event Event)
 	CloseRoom(roomID RoomID)
 }
 
 type Event struct {
-	Type EventType `json:"type"`
-	Data any       `json:"data"`
+	Type      EventType `json:"type"`
+	Data      any       `json:"data"`
+	RequestID string    `json:"requestId,omitempty"`
 }
 
 type EventType string
 
 const (
+	EventResult      EventType = "result"
 	EventRoomJoined  EventType = "room.joined"
 	EventRoomMembers EventType = "room.members"
 )

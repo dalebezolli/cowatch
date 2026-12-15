@@ -183,6 +183,19 @@ func (r *Room) activeSockets(exclude uuid.UUID) []uuid.UUID {
 	return sockets
 }
 
+func (r *Room) Leave(privateID model.PrivateID, socketID uuid.UUID, requestID string) {
+	r.submit(func() {
+		if r.members[privateID].socketID != socketID {
+			return
+		}
+		r.exit(privateID)
+		r.delivery.Finish(socketID, Event{
+			Type: EventResult, RequestID: requestID, Data: map[string]bool{"ok": true},
+		})
+		r.publishMembers(r.memberList(), uuid.Nil)
+	})
+}
+
 func (r *Room) exit(id model.PrivateID) {
 	owner := r.members[id].IsRoomOwner
 	delete(r.members, id)
