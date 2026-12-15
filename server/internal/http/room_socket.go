@@ -2,6 +2,7 @@ package http
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"slices"
 	"time"
@@ -81,6 +82,7 @@ func (s *Server) upgradeRoomSocket(w http.ResponseWriter, r *http.Request, reque
 		return
 	}
 
+	log.Printf("Setup pumps for %q", socket.privateID)
 	go s.readPump(socket)
 	go s.ping(socket)
 }
@@ -89,15 +91,22 @@ func (s *Server) readPump(socket *roomSocket) {
 	defer s.closeRoomSocket(socket)
 
 	socket.conn.SetReadLimit(maxRoomMessage)
-	socket.conn.SetReadDeadline(time.Now().Add(pongWait))
+	// First call will be delayed by pingPeriod
+	socket.conn.SetReadDeadline(time.Now().Add(pingPeriod + pongWait))
 	socket.conn.SetPongHandler(func(string) error {
 		return socket.conn.SetReadDeadline(time.Now().Add(pongWait))
 	})
 
+	var message []byte
+	var err error
+
 	for {
-		if _, _, err := socket.conn.ReadMessage(); err != nil {
+		if _, message, err = socket.conn.ReadMessage(); err != nil {
+			log.Println("Failed while reading: ", err)
 			return
 		}
+
+		log.Println("Message: ", string(message))
 	}
 }
 
@@ -119,6 +128,8 @@ func (s *Server) ping(socket *roomSocket) {
 }
 
 func (s *Server) closeRoomSocket(socket *roomSocket) {
+	log.Printf("Closing socket %q", socket.privateID)
+
 	close(socket.done)
 	socket.conn.Close()
 	s.mu.Lock()
