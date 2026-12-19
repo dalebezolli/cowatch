@@ -17,10 +17,11 @@ type Server struct {
 	mux      *http.ServeMux
 	address  string
 
-	authService *service.AuthService
-	mu          sync.RWMutex
-	sockets     map[uuid.UUID]*roomSocket
-	rooms       map[room.RoomID]*room.Room
+	authService     *service.AuthService
+	mu              sync.RWMutex
+	sockets         map[uuid.UUID]*roomSocket
+	rooms           map[room.RoomID]*room.Room
+	privateIDInRoom map[model.PrivateID]*room.Room
 }
 
 func NewServer(authService *service.AuthService, address string) (*Server, error) {
@@ -36,8 +37,9 @@ func NewServer(authService *service.AuthService, address string) (*Server, error
 
 		authService: authService,
 
-		sockets: make(map[uuid.UUID]*roomSocket),
-		rooms:   make(map[room.RoomID]*room.Room),
+		sockets:         make(map[uuid.UUID]*roomSocket),
+		rooms:           make(map[room.RoomID]*room.Room),
+		privateIDInRoom: make(map[model.PrivateID]*room.Room),
 	}
 
 	mux.HandleFunc("/api/rooms", s.roomHandler(http.MethodPost, s.createRoom))

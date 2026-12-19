@@ -17,9 +17,23 @@ For each change, settle the relevant behavior in the spec and write a short acce
 
 ## 2. Queue and permissions
 
-- [ ] Add the bounded queue, versioned index edits, and author-based permissions. Reject stale or invalid edits without changing state.
-- [ ] Resolve policy submission and administrator grant rules in the protocol, then implement both flows.
-- [ ] Verify the queue cap, concurrent edits, ownership checks, admin reset on disconnect, and roster or queue updates after accepted changes.
+- [x] Add the bounded queue, versioned index edits, and author-based permissions. Reject stale or invalid edits without changing state.
+- [x] Resolve policy submission and administrator grant rules in the protocol, then implement both flows.
+- [x] Verify the queue cap, concurrent edits, ownership checks, admin reset on disconnect, and roster or queue updates after accepted changes.
+
+To verify, let everyone add videos and limit removal to authors. Two authorized editors act on the same queue version. One edit succeeds. The other gets `stale_queue` and the current queue. An administrator loses their privileges after disconnecting and reconnecting.
+
+## 2.5. Manual testing
+
+- [x] Verify pinging.
+- [x] Verify reconnections to the server (that they update presence correctly).
+- [x] Verify that a socket connecting in a room that they're already connected to closes the old one
+- [ ] Verify that connection to a new room for an existing socket is prohibited.
+- [ ] Verify that a connection to a new room for a new socket with an existing ID is prohibited unless their presence is reserved.
+
+Maybe reservation is too long :3
+
+- [ ] Verify all other features
 
 ## 3. Authentication and credential boundaries
 

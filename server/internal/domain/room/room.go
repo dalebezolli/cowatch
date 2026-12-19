@@ -26,6 +26,9 @@ type Room struct {
 	pendingJoins map[model.PrivateID]int
 	nextDeadline time.Time
 
+	queue  QueueState
+	policy RoomPolicy
+
 	commands chan func()
 	done     chan struct{}
 	delivery EventDelivery
@@ -57,6 +60,9 @@ func NewRoom(name string, creator *model.User, delivery EventDelivery) (*Room, e
 		pendingJoins: make(map[model.PrivateID]int),
 		nextDeadline: owner.reservedUntil,
 
+		queue:  QueueState{Queue: []QueueEntry{}},
+		policy: defaultPolicy(),
+
 		commands: make(chan func()),
 		done:     make(chan struct{}),
 		delivery: delivery,
@@ -74,24 +80,32 @@ func newMember(user *model.User, isOwner bool) Member {
 
 func (r *Room) ReserveJoin(privateID model.PrivateID) error {
 	result := make(chan error, 1)
+
 	if !r.submit(func() {
+		// if the member doesn't exist && the memeber hasn't attempted ANY join
 		if _, exists := r.members[privateID]; !exists && r.pendingJoins[privateID] == 0 {
 			occupied := len(r.members)
+
+			// if any other pending join isn't in the room yet account for them
+			// NOTE: is this reallly needed?
 			for id := range r.pendingJoins {
 				if _, exists := r.members[id]; !exists {
 					occupied++
 				}
 			}
+
 			if occupied >= MaxMembers {
 				result <- ErrRoomFull
 				return
 			}
 		}
+
 		r.pendingJoins[privateID]++
 		result <- nil
 	}) {
 		return ErrRoomClosed
 	}
+
 	return <-result
 }
 
@@ -141,7 +155,7 @@ func (r *Room) Join(user *model.User, socketID uuid.UUID) bool {
 			Type: EventRoomJoined,
 			Data: RoomJoined{
 				RoomID: r.RoomID, Name: r.Name, MemberID: member.ID, Members: members,
-				Policy: defaultPolicy(), Queue: QueueState{Queue: []QueueEntry{}},
+				Policy: r.policy, Queue: r.queue,
 			},
 		})
 		r.publishMembers(members, socketID)
@@ -157,6 +171,7 @@ func (r *Room) RecordLatency(privateID model.PrivateID, socketID uuid.UUID, late
 		}
 
 		member.LatencyMs = &latencyMs
+		// NOTE: Do we have to reasign?!?!?
 		r.members[privateID] = member
 	})
 }
@@ -170,6 +185,7 @@ func (r *Room) Disconnect(privateID model.PrivateID, socketID uuid.UUID) {
 		member.socketID = uuid.Nil
 		member.Presence = "reserved"
 		member.reservedUntil = time.Now().Add(reservationTime)
+		// NOTE: Do we really want to remove administrative privileges from a reserved connection?
 		member.IsAdministrator = false
 		member.LatencyMs = nil
 		r.members[privateID] = member
@@ -196,17 +212,23 @@ func (r *Room) activeSockets(exclude uuid.UUID) []uuid.UUID {
 	return sockets
 }
 
-func (r *Room) Leave(privateID model.PrivateID, socketID uuid.UUID, requestID string) {
-	r.submit(func() {
-		if r.members[privateID].socketID != socketID {
-			return
-		}
-		r.exit(privateID)
-		r.delivery.Finish(socketID, Event{
-			Type: EventResult, RequestID: requestID, Data: map[string]bool{"ok": true},
+func (r *Room) Leave(request Request) {
+	r.submitRequest(request, func(Member) {
+		r.exit(request.PrivateID)
+		r.delivery.Finish(request.SocketID, Event{
+			Type: EventResult, RequestID: request.ID, Data: Result{OK: true},
 		})
 		r.publishMembers(r.memberList(), uuid.Nil)
 	})
+}
+
+func (r *Room) GetMemberPresence(id model.PrivateID) string {
+	m, exists := r.members[id]
+	if !exists {
+		return "not_connected"
+	}
+
+	return m.Presence
 }
 
 func (r *Room) exit(id model.PrivateID) {

@@ -3,9 +3,9 @@ package http
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,9 +25,9 @@ type roomSocket struct {
 	stopOnce  sync.Once
 	outbound  chan outboundMessage
 
-	heartbeatMu  sync.Mutex
-	pingSequence uint64
-	pendingPings []roomPing
+	failedPingCount uint8
+	pingSentAt      time.Time
+	pingDone        chan bool
 }
 
 type roomPing struct {
@@ -35,14 +35,14 @@ type roomPing struct {
 	sentAt  time.Time
 }
 
-var errPongTimeout = errors.New("room heartbeat timed out")
-
 const (
 	roomSubprotocol = "cowatch.v1.json"
 	maxRoomMessage  = 512
 	decimalBase     = 10
+
+	pingTotalFails  = 3
 	pingPeriod      = 10 * time.Second
-	pongWait        = 15 * time.Second
+	pongWait        = 5 * time.Second
 	socketWriteWait = 15 * time.Second
 	socketCloseWait = 2 * time.Second
 )
@@ -64,6 +64,11 @@ func (s *Server) joinRoom(w http.ResponseWriter, r *http.Request, user *model.Us
 	}
 	if !slices.Contains(websocket.Subprotocols(r), roomSubprotocol) {
 		sendRoomError(w, http.StatusBadRequest, "unsupported_protocol")
+		return
+	}
+
+	if s.isInExistingRoom(user) {
+		sendRoomError(w, http.StatusConflict, "already_connected")
 		return
 	}
 
@@ -93,6 +98,7 @@ func (s *Server) upgradeRoomSocket(w http.ResponseWriter, r *http.Request, reque
 	socket := &roomSocket{
 		id: uuid.New(), privateID: user.Id, conn: conn, room: requestedRoom,
 		done: make(chan struct{}), outbound: make(chan outboundMessage, 128),
+		pingDone: make(chan bool),
 	}
 	s.mu.Lock()
 	s.sockets[socket.id] = socket
@@ -102,12 +108,16 @@ func (s *Server) upgradeRoomSocket(w http.ResponseWriter, r *http.Request, reque
 		return
 	}
 
-	go s.readPump(socket)
+	s.mu.Lock()
+	s.privateIDInRoom[user.Id] = requestedRoom
+	s.mu.Unlock()
+
+	go socket.readPump(s)
 	go socket.writePump()
 }
 
-func (s *Server) readPump(socket *roomSocket) {
-	defer s.closeRoomSocket(socket)
+func (socket *roomSocket) readPump(server *Server) {
+	defer server.closeRoomSocket(socket)
 
 	socket.conn.SetReadLimit(maxRoomMessage)
 	socket.conn.SetPongHandler(socket.handlePong)
@@ -117,6 +127,7 @@ func (s *Server) readPump(socket *roomSocket) {
 	for {
 		kind, message, err := socket.conn.ReadMessage()
 		if err != nil {
+			log.Printf("(%s) Error while reading next message %s", socket.privateID, err.Error())
 			return
 		}
 
@@ -124,19 +135,85 @@ func (s *Server) readPump(socket *roomSocket) {
 			continue
 		}
 
-		var command room.RoomLeaveCommand
+		log.Printf("(%s) Received message: %s", socket.privateID, message)
 
-		if kind != websocket.TextMessage || json.Unmarshal(message, &command) != nil ||
-			command.Data == nil || strings.TrimSpace(command.RequestID) == "" {
-			continue
-		}
-
-		isLeave := command.Type == room.CommandRoomLeave
-		if isLeave {
-			leaving = true
-			socket.room.Leave(socket.privateID, socket.id, command.RequestID)
+		isTextMessage := kind == websocket.TextMessage
+		if isTextMessage {
+			leaving = socket.dispatchCommand(message)
 		}
 	}
+}
+
+func (socket *roomSocket) dispatchCommand(message []byte) (leaving bool) {
+	var command room.Command
+	if err := json.Unmarshal(message, &command); err != nil {
+		return false
+	}
+
+	hasRequestID := len(strings.TrimSpace(command.RequestID)) > 0
+	hasObject := len(command.Data) > 0 && command.Data[0] == '{'
+	if !hasRequestID || !hasObject || len(command.Type) == 0 {
+		return false
+	}
+
+	request := room.Request{ID: command.RequestID, PrivateID: socket.privateID, SocketID: socket.id}
+
+	switch command.Type {
+	case room.CommandRoomLeave:
+		socket.room.Leave(request)
+		return true
+
+	case room.CommandRoomAdminSet:
+		var data room.RoomAdminSet
+		if err := json.Unmarshal(command.Data, &data); err != nil {
+			return false
+		}
+
+		hasRoleChange := data.MemberID != nil && data.IsAdministrator != nil
+		if hasRoleChange {
+			socket.room.SetAdministrator(request, *data.MemberID, *data.IsAdministrator)
+		}
+
+	case room.CommandRoomPolicySet:
+		var data room.RoomPolicySet
+		if err := json.Unmarshal(command.Data, &data); err != nil {
+			return false
+		}
+
+		if policy, complete := data.FullPolicy(); complete {
+			socket.room.SetPolicy(request, policy)
+		}
+
+	case room.CommandQueueAdd:
+		var data room.QueueAdd
+		if err := json.Unmarshal(command.Data, &data); err == nil && data.YouTubeID != nil {
+			socket.room.AddVideo(request, *data.YouTubeID)
+		}
+
+	case room.CommandQueueRemove:
+		var data room.QueueRemove
+		if err := json.Unmarshal(command.Data, &data); err != nil {
+			return false
+		}
+
+		hasIndex := data.Index != nil && data.ExpectedVersion != nil
+		if hasIndex {
+			socket.room.RemoveVideo(request, *data.Index, *data.ExpectedVersion)
+		}
+
+	case room.CommandQueueMove:
+		var data room.QueueMove
+		if err := json.Unmarshal(command.Data, &data); err != nil {
+			return false
+		}
+
+		hasMove := data.FromIndex != nil && data.ToIndex != nil && data.ExpectedVersion != nil
+		if hasMove {
+			socket.room.MoveVideo(request, *data.FromIndex, *data.ToIndex, *data.ExpectedVersion)
+		}
+	}
+
+	return false
 }
 
 func (socket *roomSocket) stop() {
@@ -174,10 +251,7 @@ func (socket *roomSocket) writePump() {
 }
 
 func (socket *roomSocket) awaitCloseReply() {
-	socket.heartbeatMu.Lock()
-	socket.pendingPings = nil
 	err := socket.conn.NetConn().SetReadDeadline(time.Time{})
-	socket.heartbeatMu.Unlock()
 	if err != nil {
 		return
 	}
@@ -196,68 +270,59 @@ func (socket *roomSocket) awaitCloseReply() {
 }
 
 func (socket *roomSocket) sendPing() error {
-	socket.heartbeatMu.Lock()
+	socket.pingSentAt = time.Now()
+	deadline := socket.pingSentAt.Add(pongWait)
 
-	now := time.Now()
-	if socket.pongOverdue(now) {
-		socket.heartbeatMu.Unlock()
-		return errPongTimeout
+	if socket.failedPingCount >= pingTotalFails-1 {
+		log.Printf("(%s) Setup disconnect attempt", socket.privateID)
+		if err := socket.conn.SetReadDeadline(deadline); err != nil {
+			return err
+		}
 	}
 
-	socket.pingSequence++
-	payload := strconv.FormatUint(socket.pingSequence, decimalBase)
-	socket.pendingPings = append(socket.pendingPings, roomPing{payload: payload, sentAt: now})
-	deadline := socket.pendingPings[0].sentAt.Add(pongWait)
-	err := socket.conn.NetConn().SetReadDeadline(deadline)
-	socket.heartbeatMu.Unlock()
+	log.Printf("(%s) Sent ping", socket.privateID)
+	err := socket.conn.WriteControl(websocket.PingMessage, nil, deadline)
+
 	if err != nil {
 		return err
 	}
 
-	return socket.conn.WriteControl(websocket.PingMessage, []byte(payload), deadline)
+	pingDeadline := time.NewTimer(pongWait)
+	go func() {
+		select {
+		case <-pingDeadline.C:
+			socket.failedPingCount++
+			log.Printf("(%s) Failed to receive ping on time (%d)", socket.privateID, socket.failedPingCount)
+		case <-socket.pingDone:
+			socket.failedPingCount = 0
+			pingDeadline.Stop()
+		}
+	}()
+
+	return nil
 }
 
 func (socket *roomSocket) handlePong(payload string) error {
 	receivedAt := time.Now()
-	socket.heartbeatMu.Lock()
-	if socket.pongOverdue(receivedAt) {
-		socket.heartbeatMu.Unlock()
-		return errPongTimeout
-	}
 
-	index := slices.IndexFunc(socket.pendingPings, func(ping roomPing) bool {
-		return ping.payload == payload
-	})
-	if index == -1 {
-		socket.heartbeatMu.Unlock()
-		return nil
-	}
+	log.Printf("(%s) Received pong", socket.privateID)
+	socket.pingDone <- true
 
-	latency := receivedAt.Sub(socket.pendingPings[index].sentAt)
-	socket.pendingPings = slices.Delete(socket.pendingPings, 0, index+1)
-
-	var deadline time.Time
-	if len(socket.pendingPings) > 0 {
-		deadline = socket.pendingPings[0].sentAt.Add(pongWait)
-	}
-	err := socket.conn.NetConn().SetReadDeadline(deadline)
-	socket.heartbeatMu.Unlock()
-	if err != nil {
+	if err := socket.conn.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
 
+	latency := receivedAt.Sub(socket.pingSentAt)
 	socket.room.RecordLatency(socket.privateID, socket.id, int(latency.Milliseconds()))
 	return nil
 }
 
-func (socket *roomSocket) pongOverdue(now time.Time) bool {
-	return len(socket.pendingPings) > 0 && !now.Before(socket.pendingPings[0].sentAt.Add(pongWait))
-}
-
 func (s *Server) closeRoomSocket(socket *roomSocket) {
+	log.Printf("(%s) Closing connection", socket.privateID)
 	socket.stop()
 	s.mu.Lock()
 	delete(s.sockets, socket.id)
+	delete(s.privateIDInRoom, socket.privateID)
 	s.mu.Unlock()
 	socket.room.Disconnect(socket.privateID, socket.id)
 }

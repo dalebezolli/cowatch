@@ -21,6 +21,8 @@ const (
 	EventResult      EventType = "result"
 	EventRoomJoined  EventType = "room.joined"
 	EventRoomMembers EventType = "room.members"
+	EventRoomPolicy  EventType = "room.policy"
+	EventQueueState  EventType = "queue.state"
 )
 
 type RoomJoined struct {
@@ -37,46 +39,37 @@ type RoomMembers struct {
 	Members []Member `json:"members"`
 }
 
+type RoomPolicyUpdate struct {
+	Policy RoomPolicy `json:"policy"`
+}
+
 type Assignment struct {
 	MemberID *uuid.UUID `json:"memberId"`
 	Term     int        `json:"term"`
 }
 
-type QueueState struct {
-	Queue        []QueueEntry `json:"queue"`
-	QueueVersion int          `json:"queueVersion"`
+type ErrorCode string
+
+const (
+	success            ErrorCode = ""
+	ErrInvalidPayload  ErrorCode = "invalid_payload"
+	ErrForbidden       ErrorCode = "forbidden"
+	ErrMemberNotFound  ErrorCode = "member_not_found"
+	ErrQueueFull       ErrorCode = "queue_full"
+	ErrStaleQueue      ErrorCode = "stale_queue"
+	ErrIndexOutOfRange ErrorCode = "index_out_of_range"
+)
+
+type Result struct {
+	OK        bool      `json:"ok"`
+	ErrorCode ErrorCode `json:"errorCode,omitempty"`
 }
 
-type QueueEntry struct {
-	QueuedBy uuid.UUID `json:"queuedBy"`
-	Video    Video     `json:"video"`
-}
-
-type Video struct {
-	YouTubeID string `json:"youtubeId"`
-}
-
-type RoomPolicy struct {
-	Queue    QueuePolicy    `json:"queue"`
-	Playback PlaybackPolicy `json:"playback"`
-}
-
-type QueuePolicy struct {
-	Add     string `json:"add"`
-	Remove  string `json:"remove"`
-	Reorder string `json:"reorder"`
-}
-
-type PlaybackPolicy struct {
-	Control string `json:"control"`
-	Skip    string `json:"skip"`
-}
-
-func defaultPolicy() RoomPolicy {
-	return RoomPolicy{
-		Queue:    QueuePolicy{Add: "none", Remove: "none", Reorder: "none"},
-		Playback: PlaybackPolicy{Control: "none", Skip: "none"},
-	}
+func (r *Room) sendResult(request Request, code ErrorCode) {
+	r.delivery.Deliver([]uuid.UUID{request.SocketID}, Event{
+		Type: EventResult, RequestID: request.ID,
+		Data: Result{OK: code == success, ErrorCode: code},
+	})
 }
 
 func (r *Room) publishMembers(members []Member, exclude uuid.UUID) {
