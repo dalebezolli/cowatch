@@ -12,3 +12,6 @@ node_modules/
 .env
 log_*
 *.db
+
+# Delve debug binaries
+/server/__debug_bin*
