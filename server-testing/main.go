@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,8 @@ var isDone = false
 var hostAddress = flag.String("addr", "localhost:9090", "Address of the server")
 var authHeader = flag.String("auth", "local-dev-token", "Authorization Header of user")
 var clientConn *websocket.Conn
+const percentage = 100
+const pingFailRate = 0
 
 type action struct {
 	name        string
@@ -56,7 +59,7 @@ func main() {
 
 	var availableActions []action
 	availableActions = []action{
-		{"create-room", "Create a room", func(args ...string) {
+		{"room-create", "Create a room", func(args ...string) {
 			var roomName string
 			if args != nil && len(args) > 0 {
 				roomName = args[0]
@@ -66,7 +69,7 @@ func main() {
 
 			createRoom(*hostAddress, *authHeader, roomName)
 		}},
-		{"join-room", "Join a room", func(args ...string) {
+		{"room-join", "Join a room", func(args ...string) {
 			var roomId string
 			if args != nil && len(args) > 0 {
 				roomId = args[0]
@@ -75,6 +78,13 @@ func main() {
 			}
 
 			joinRoom(*hostAddress, *authHeader, roomId)
+		}},
+		{"room-leave", "Leave currently connected room", func(args ...string) {
+			if clientConn == nil {
+				fmt.Println("Client not connected to any room")
+			}
+
+			sendRaw(clientConn, `{"type":"room.leave", "requestId":"0", "data":null}`)
 		}},
 		{"send-raw", "Sends a raw message", func(args ...string) {
 			var msg string
@@ -134,8 +144,20 @@ func createRoom(hostAddress, authHeader, name string) {
 		return
 	}
 
-	resBody, _ := io.ReadAll(res.Body)
-	fmt.Print("Room created successfully with response: ", string(resBody))
+	var response struct {
+		RoomId string `json:"roomId"`
+	}
+
+	err = json.NewDecoder(res.Body).Decode(&response)
+	if err != nil {
+		fmt.Println("Failed to parse json", err)
+
+		resBody, _ := io.ReadAll(res.Body)
+		fmt.Print("Room created:", string(resBody))
+		return
+	}
+
+	fmt.Println("Room ID:", response.RoomId)
 }
 
 func joinRoom(hostAddress, authHeader, roomId string) {
@@ -159,6 +181,10 @@ func joinRoom(hostAddress, authHeader, roomId string) {
 
 	clientConn = conn
 	clientConn.SetPingHandler(func(appData string) error {
+		if rand.IntN(100) < pingFailRate {
+			return nil
+		}
+
 		return clientConn.WriteControl(websocket.PongMessage, []byte{}, time.Now().Add(pongWriteDeadline))
 	})
 

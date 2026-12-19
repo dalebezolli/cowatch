@@ -23,3 +23,6 @@ Run commands from the indicated directory.
 - Follow the local conventions in the code you touch and keep unrelated cleanup out of the diff.
 - Run the checks relevant to the change and report any you could not run.
 - No comments unless necessary. Make the code clearer instead.
+- The code must be human-readable. This means clearer names, more vertical space and statement grouping through spacing, etc.
+- Name conditions and compared strings: `const isJumping = player.state === playerStates.jumping`, not `player.state === 'jumping'` inline.
+- Name every number other than 0, 1 and -1: `const maxHealth = 100`, not a bare `100`.
